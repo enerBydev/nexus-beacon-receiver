@@ -431,14 +431,16 @@ fn validate_payload(payload: &BeaconPayload) -> Result<(), &'static str> {
 
 /// Case-insensitive "Bearer " prefix extraction from Authorization header.
 /// Per RFC 7235, the auth-scheme token is case-insensitive.
-fn extract_bearer_token(header: &str) -> &str {
-    if header.len() >= 7 {
-        let prefix = &header[..7];
-        if prefix.eq_ignore_ascii_case("Bearer ") {
-            return &header[7..];
-        }
+/// Returns `None` when the header does not use the Bearer scheme.
+/// Uses `split_once` so the slice is always on a UTF-8 char boundary
+/// (indexing `header[..7]` could panic on multi-byte header values).
+fn extract_bearer_token(header: &str) -> Option<&str> {
+    let (scheme, token) = header.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("Bearer") {
+        Some(token)
+    } else {
+        None
     }
-    header
 }
 
 /// Overwrite a String's heap memory with zeroes to prevent credential leakage
@@ -464,8 +466,10 @@ fn validate_auth(req: &Request, ctx: &RouteContext<()>) -> Result<(), ()> {
         Ok(Some(h)) => h,
         _ => return Err(()),
     };
-    let token = extract_bearer_token(&header);
-    let is_valid = constant_time_eq(token, &expected);
+    let is_valid = match extract_bearer_token(&header) {
+        Some(token) => constant_time_eq(token, &expected),
+        None => false,
+    };
     zeroize_string(&mut expected);
     zeroize_string(&mut header);
 
@@ -904,27 +908,40 @@ mod tests {
 
     #[test]
     fn extract_bearer_token_standard() {
-        assert_eq!(extract_bearer_token("Bearer abc123"), "abc123");
+        assert_eq!(extract_bearer_token("Bearer abc123"), Some("abc123"));
     }
 
     #[test]
     fn extract_bearer_token_lowercase() {
-        assert_eq!(extract_bearer_token("bearer abc123"), "abc123");
+        assert_eq!(extract_bearer_token("bearer abc123"), Some("abc123"));
     }
 
     #[test]
     fn extract_bearer_token_mixed_case() {
-        assert_eq!(extract_bearer_token("BEARER abc123"), "abc123");
+        assert_eq!(extract_bearer_token("BEARER abc123"), Some("abc123"));
     }
 
     #[test]
     fn extract_bearer_token_no_prefix() {
-        assert_eq!(extract_bearer_token("abc123"), "abc123");
+        assert_eq!(extract_bearer_token("abc123"), None);
+    }
+
+    #[test]
+    fn extract_bearer_token_wrong_scheme() {
+        assert_eq!(extract_bearer_token("Basic abc123"), None);
     }
 
     #[test]
     fn extract_bearer_token_empty_after_prefix() {
-        assert_eq!(extract_bearer_token("Bearer "), "");
+        assert_eq!(extract_bearer_token("Bearer "), Some(""));
+    }
+
+    #[test]
+    fn extract_bearer_token_multibyte_no_panic() {
+        // A multi-byte char straddling byte index 7 must not panic.
+        assert_eq!(extract_bearer_token("Beareré token"), None);
+        assert_eq!(extract_bearer_token("Béarer abc123"), None);
+        assert_eq!(extract_bearer_token("Bearer😀"), None);
     }
 
     #[test]
@@ -1092,8 +1109,8 @@ mod tests {
 
     #[test]
     fn extract_bearer_token_tab_separator() {
-        // Tab is NOT a space — "Bearer\t" should NOT match
-        assert_eq!(extract_bearer_token("Bearer\tabc"), "Bearer\tabc");
+        // Tab is NOT a space separator per RFC 7235 (SP only)
+        assert_eq!(extract_bearer_token("Bearer\tabc"), None);
     }
 
     #[test]
