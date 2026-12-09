@@ -302,6 +302,23 @@ fn error_response(status: u16, msg: &'static str, cors: &Cors) -> Result<Respons
     Response::from_json(&ErrorResponse { error: msg })?.with_status(status).with_cors(cors)
 }
 
+/// Log an internal failure and return a generic 500 response.
+/// The underlying error must never reach the client: the workers-rs fetch glue
+/// turns a propagated `Err` into `Response::error(e.to_string(), 500)`, which
+/// would expose D1/SQL internals.
+fn internal_error(cors: &Cors) -> Result<Response> {
+    worker::console_error!("internal error while handling request");
+    Response::error("internal server error", 500)?.with_cors(cors)
+}
+
+/// Attach CORS headers to a response, mapping failures to a generic 500.
+fn finish(response: Response, cors: &Cors) -> Result<Response> {
+    match response.with_cors(cors) {
+        Ok(response) => Ok(response),
+        Err(_) => internal_error(cors),
+    }
+}
+
 /// Constant-time string comparison resistant to timing side-channel attacks.
 /// XORs all bytes and ORs length difference so comparison time is independent
 /// of where strings differ. Does NOT use ring/subtle (won't compile to wasm32).
@@ -495,7 +512,10 @@ async fn handle_beacon(mut req: Request, ctx: RouteContext<()>) -> Result<Respon
     }
 
     // Content-Type validation — must be application/json
-    let content_type = req.headers().get("Content-Type")?.unwrap_or_default();
+    let content_type = match req.headers().get("Content-Type") {
+        Ok(value) => value.unwrap_or_default(),
+        Err(_) => return internal_error(&cors),
+    };
     if !content_type.to_lowercase().starts_with("application/json") {
         worker::console_error!("beacon rejected: invalid Content-Type");
         return error_response(415, "unsupported media type", &cors);
@@ -503,8 +523,10 @@ async fn handle_beacon(mut req: Request, ctx: RouteContext<()>) -> Result<Respon
 
     // Body size limit: fast reject on Content-Length. This header is optional
     // and attacker-controlled, so the real cap is enforced while reading below.
-    let content_length: usize =
-        req.headers().get("Content-Length")?.unwrap_or_default().parse().unwrap_or(0);
+    let content_length: usize = match req.headers().get("Content-Length") {
+        Ok(value) => value.unwrap_or_default().parse().unwrap_or(0),
+        Err(_) => return internal_error(&cors),
+    };
     if content_length > MAX_BEACON_BODY_BYTES {
         worker::console_error!("beacon rejected: body exceeds 10KB limit");
         return error_response(413, "payload too large", &cors);
@@ -564,7 +586,7 @@ async fn handle_beacon(mut req: Request, ctx: RouteContext<()>) -> Result<Respon
         serde_json::to_string(&payload.stats.client_types).unwrap_or_else(|_| "{}".to_string());
 
     // Upsert beacon row
-    let upsert_stmt = worker::query!(
+    let upsert_stmt = match worker::query!(
         &db,
         "INSERT OR REPLACE INTO beacons \
          (instance_id, version, date, total_requests, unique_fingerprints, \
@@ -579,10 +601,18 @@ async fn handle_beacon(mut req: Request, ctx: RouteContext<()>) -> Result<Respon
         &client_types_json,
         &payload.stats.avg_message_count,
         &payload.stats.tool_use_ratio,
-    )?;
-    upsert_stmt.run().await?;
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return internal_error(&cors),
+    };
+    if upsert_stmt.run().await.is_err() {
+        return internal_error(&cors);
+    }
 
-    Response::from_json(&serde_json::json!({"status": "ok"}))?.with_cors(&cors)
+    match Response::from_json(&serde_json::json!({"status": "ok"})) {
+        Ok(response) => finish(response, &cors),
+        Err(_) => internal_error(&cors),
+    }
 }
 
 /// `GET /v1/stats` — return detailed stats for the last 30 days.
@@ -597,18 +627,30 @@ async fn handle_stats(_req: Request, ctx: RouteContext<()>) -> Result<Response> 
         Err(_) => return error_response(500, "internal server error", &cors),
     };
 
-    let stmt = worker::query!(
+    let stmt = match worker::query!(
         &db,
         "SELECT date, total_instances, total_requests, total_unique_users, \
          models_used, client_types, avg_message_count, tool_use_ratio, versions \
          FROM daily_global_stats \
          ORDER BY date DESC \
          LIMIT 30",
-    )?;
-    let result = stmt.all().await?;
-    let stats: Vec<DailyGlobalStats> = result.results()?;
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return internal_error(&cors),
+    };
+    let result = match stmt.all().await {
+        Ok(result) => result,
+        Err(_) => return internal_error(&cors),
+    };
+    let stats: Vec<DailyGlobalStats> = match result.results() {
+        Ok(stats) => stats,
+        Err(_) => return internal_error(&cors),
+    };
 
-    Response::from_json(&StatsResponse { stats })?.with_cors(&cors)
+    match Response::from_json(&StatsResponse { stats }) {
+        Ok(response) => finish(response, &cors),
+        Err(_) => internal_error(&cors),
+    }
 }
 
 /// `GET /v1/stats/summary` — lightweight aggregated numbers.
@@ -623,7 +665,7 @@ async fn handle_summary(_req: Request, ctx: RouteContext<()>) -> Result<Response
         Err(_) => return error_response(500, "internal server error", &cors),
     };
 
-    let stmt = worker::query!(
+    let stmt = match worker::query!(
         &db,
         "SELECT \
              COALESCE(SUM(total_instances), 0) as total_instances, \
@@ -631,15 +673,24 @@ async fn handle_summary(_req: Request, ctx: RouteContext<()>) -> Result<Response
              COALESCE(SUM(total_unique_users), 0) as total_unique_users, \
              COUNT(*) as days_active \
          FROM daily_global_stats",
-    )?;
-    let summary: SummaryResponse = stmt.first(None).await?.unwrap_or(SummaryResponse {
-        total_instances: 0,
-        total_requests: 0,
-        total_unique_users: 0,
-        days_active: 0,
-    });
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return internal_error(&cors),
+    };
+    let summary: SummaryResponse = match stmt.first(None).await {
+        Ok(row) => row.unwrap_or(SummaryResponse {
+            total_instances: 0,
+            total_requests: 0,
+            total_unique_users: 0,
+            days_active: 0,
+        }),
+        Err(_) => return internal_error(&cors),
+    };
 
-    Response::from_json(&summary)?.with_cors(&cors)
+    match Response::from_json(&summary) {
+        Ok(response) => finish(response, &cors),
+        Err(_) => internal_error(&cors),
+    }
 }
 
 /// `GET /v1/stats/shield` — Shields.io compatible badge data.
@@ -654,11 +705,17 @@ async fn handle_shield(_req: Request, ctx: RouteContext<()>) -> Result<Response>
         Err(_) => return error_response(500, "internal server error", &cors),
     };
 
-    let stmt = worker::query!(
+    let stmt = match worker::query!(
         &db,
         "SELECT COALESCE(SUM(total_instances), 0) as total_instances FROM daily_global_stats",
-    )?;
-    let row: serde_json::Value = stmt.first(None).await?.unwrap_or_default();
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return internal_error(&cors),
+    };
+    let row: serde_json::Value = match stmt.first(None).await {
+        Ok(row) => row.unwrap_or_default(),
+        Err(_) => return internal_error(&cors),
+    };
     let total = row.get("total_instances").and_then(|v| v.as_i64()).unwrap_or(0);
 
     let shield = ShieldResponse {
@@ -669,13 +726,19 @@ async fn handle_shield(_req: Request, ctx: RouteContext<()>) -> Result<Response>
         named_logo: "cloudflare",
     };
 
-    Response::from_json(&shield)?.with_cors(&cors)
+    match Response::from_json(&shield) {
+        Ok(response) => finish(response, &cors),
+        Err(_) => internal_error(&cors),
+    }
 }
 
 /// `OPTIONS /*` — CORS preflight.
 fn handle_options(_req: Request, ctx: RouteContext<()>) -> Result<Response> {
     let cors = cors_config(&ctx);
-    Response::empty()?.with_status(204).with_cors(&cors)
+    match Response::empty() {
+        Ok(response) => finish(response.with_status(204), &cors),
+        Err(_) => internal_error(&cors),
+    }
 }
 
 // ---------------------------------------------------------------------------
