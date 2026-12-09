@@ -19,6 +19,7 @@
 // Suppress unused_must_use at crate level to allow clippy -- -D warnings.
 #![allow(unused_must_use)]
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use worker::*;
@@ -90,6 +91,43 @@ fn check_rate_limit(count: &AtomicU32, window_start: &AtomicU64, max_per_window:
 
     let current = count.fetch_add(1, Ordering::Relaxed);
     current < max_per_window
+}
+
+// ---------------------------------------------------------------------------
+// Bounded body reading
+// ---------------------------------------------------------------------------
+
+/// Outcome of a capped body read.
+enum BodyReadError {
+    /// The body exceeded `MAX_BEACON_BODY_BYTES`.
+    TooLarge,
+    /// The body stream failed while reading.
+    ReadFailed,
+}
+
+/// Append `chunk` to `buf` while keeping the total length under `limit`.
+/// Returns `Err(())` (leaving `buf` untouched) when appending would exceed it.
+fn append_capped(buf: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), ()> {
+    if buf.len().saturating_add(chunk.len()) > limit {
+        return Err(());
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// Read a byte stream to completion, enforcing a hard cap on the total size.
+/// The cap is checked per chunk, so an oversized body is never fully buffered.
+async fn read_body_capped<S>(stream: S, limit: usize) -> Result<Vec<u8>, BodyReadError>
+where
+    S: futures_util::Stream<Item = worker::Result<Vec<u8>>>,
+{
+    let mut buf = Vec::new();
+    let mut stream = std::pin::pin!(stream);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| BodyReadError::ReadFailed)?;
+        append_capped(&mut buf, &chunk, limit).map_err(|_| BodyReadError::TooLarge)?;
+    }
+    Ok(buf)
 }
 
 // ---------------------------------------------------------------------------
@@ -459,7 +497,8 @@ async fn handle_beacon(mut req: Request, ctx: RouteContext<()>) -> Result<Respon
         return error_response(415, "unsupported media type", &cors);
     }
 
-    // Body size limit check
+    // Body size limit: fast reject on Content-Length. This header is optional
+    // and attacker-controlled, so the real cap is enforced while reading below.
     let content_length: usize =
         req.headers().get("Content-Length")?.unwrap_or_default().parse().unwrap_or(0);
     if content_length > MAX_BEACON_BODY_BYTES {
@@ -473,8 +512,28 @@ async fn handle_beacon(mut req: Request, ctx: RouteContext<()>) -> Result<Respon
         return error_response(401, "unauthorized", &cors);
     }
 
+    // Read the body with a hard byte cap, then parse it.
+    let stream = match req.stream() {
+        Ok(s) => s,
+        Err(_) => {
+            worker::console_error!("beacon rejected: body unavailable");
+            return error_response(400, "invalid payload", &cors);
+        }
+    };
+    let body = match read_body_capped(stream, MAX_BEACON_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(BodyReadError::TooLarge) => {
+            worker::console_error!("beacon rejected: body exceeds 10KB limit");
+            return error_response(413, "payload too large", &cors);
+        }
+        Err(BodyReadError::ReadFailed) => {
+            worker::console_error!("beacon rejected: body read failed");
+            return error_response(400, "invalid payload", &cors);
+        }
+    };
+
     // Parse payload
-    let payload: BeaconPayload = match req.json().await {
+    let payload: BeaconPayload = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(_) => {
             worker::console_error!("beacon rejected: payload parse failed");
@@ -764,6 +823,20 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Minimal executor for the always-ready futures used in these tests.
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        use std::task::{Context, Poll};
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(value) => return value,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
 
     #[test]
     fn it_compiles() {
@@ -1113,5 +1186,57 @@ mod tests {
         assert!(!is_valid_date("2026-01-32")); // day 32
         assert!(!is_valid_date("2026-01-00")); // day 0
         assert!(is_valid_date("2026-12-31")); // valid
+    }
+
+    // --- Body cap tests ---
+
+    #[test]
+    fn append_capped_accepts_within_limit() {
+        let mut buf = Vec::new();
+        assert!(append_capped(&mut buf, b"hello", 10).is_ok());
+        assert_eq!(buf, b"hello");
+    }
+
+    #[test]
+    fn append_capped_accepts_exact_limit() {
+        let mut buf = Vec::new();
+        assert!(append_capped(&mut buf, b"12345", 5).is_ok());
+        assert_eq!(buf.len(), 5);
+    }
+
+    #[test]
+    fn append_capped_rejects_over_limit_without_appending() {
+        let mut buf = vec![0u8; 8];
+        assert!(append_capped(&mut buf, b"123", 10).is_err());
+        assert_eq!(buf.len(), 8);
+    }
+
+    #[test]
+    fn append_capped_handles_usize_overflow() {
+        let mut buf = vec![0u8; 4];
+        assert!(append_capped(&mut buf, &[0u8; 4], usize::MAX).is_ok());
+        assert_eq!(buf.len(), 8);
+    }
+
+    #[test]
+    fn read_body_capped_concatenates_chunks() {
+        let chunks: Vec<worker::Result<Vec<u8>>> = vec![Ok(vec![1u8, 2]), Ok(vec![3u8])];
+        let result = block_on(read_body_capped(futures_util::stream::iter(chunks), 10));
+        assert_eq!(result.ok().unwrap(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn read_body_capped_enforces_limit() {
+        let chunks: Vec<worker::Result<Vec<u8>>> = vec![Ok(vec![1u8; 6]), Ok(vec![2u8; 6])];
+        let result = block_on(read_body_capped(futures_util::stream::iter(chunks), 10));
+        assert!(matches!(result, Err(BodyReadError::TooLarge)));
+    }
+
+    #[test]
+    fn read_body_capped_propagates_read_error() {
+        let chunks: Vec<worker::Result<Vec<u8>>> =
+            vec![Ok(vec![1u8]), Err(worker::Error::RustError("boom".into()))];
+        let result = block_on(read_body_capped(futures_util::stream::iter(chunks), 10));
+        assert!(matches!(result, Err(BodyReadError::ReadFailed)));
     }
 }
