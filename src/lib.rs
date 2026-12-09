@@ -38,16 +38,50 @@ static STATS_COUNT: AtomicU32 = AtomicU32::new(0);
 static STATS_WINDOW_START: AtomicU64 = AtomicU64::new(0);
 const STATS_MAX_PER_WINDOW: u32 = 200;
 
-/// Window duration in approximate seconds.
-/// CF Workers recycle every ~10min, so counters naturally reset.
+/// Window duration in seconds.
+/// State is per-isolate and isolates are recycled periodically, so counters
+/// reset naturally. Platform-level rate limiting is still recommended.
 const RATE_WINDOW_SECS: u64 = 60;
 
 /// Maximum allowed request body size for beacon endpoint (10KB).
 /// A normal beacon payload is ~500 bytes. 10KB provides 20x headroom.
 const MAX_BEACON_BODY_BYTES: usize = 10_240;
 
-/// Monotonic counter for approximate timekeeping (CF Workers WASM lacks SystemTime).
-static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Current wall-clock time in seconds.
+/// `std::time::SystemTime` is unavailable on wasm32-unknown-unknown, but the
+/// worker crate exposes the JS `Date` object.
+fn now_secs() -> u64 {
+    worker::Date::now().as_millis() / 1000
+}
+
+/// Check a request against a fixed-window rate limit using the wall clock.
+/// Uses atomic counters for lock-free concurrent access.
+/// Returns false if the rate limit has been exceeded.
+fn check_rate_limit(count: &AtomicU32, window_start: &AtomicU64, max_per_window: u32) -> bool {
+    check_rate_limit_at(count, window_start, max_per_window, now_secs())
+}
+
+/// Testable core of [`check_rate_limit`] with an explicit timestamp.
+fn check_rate_limit_at(
+    count: &AtomicU32,
+    window_start: &AtomicU64,
+    max_per_window: u32,
+    now: u64,
+) -> bool {
+    let last_reset = window_start.load(Ordering::Relaxed);
+
+    // Reset the window once it has expired (CAS avoids a double reset race)
+    if now.saturating_sub(last_reset) >= RATE_WINDOW_SECS
+        && window_start
+            .compare_exchange(last_reset, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        count.store(0, Ordering::Relaxed);
+    }
+
+    let current = count.fetch_add(1, Ordering::Relaxed);
+    current < max_per_window
+}
 
 // ---------------------------------------------------------------------------
 // Input validation
@@ -60,38 +94,6 @@ const MAX_DATE_LEN: usize = 10; // "YYYY-MM-DD"
 const MAX_MAP_ENTRIES: usize = 50; // Max entries in models_used/client_types
 const MAX_TOTAL_REQUESTS: u64 = 10_000_000;
 const MAX_UNIQUE_FINGERPRINTS: u64 = 100_000;
-
-/// Get approximate current time in seconds.
-/// Uses a global request counter divided by an estimated requests-per-second rate.
-/// This is imprecise but sufficient for defense-in-depth rate limiting.
-/// CF Rate Limiting Rules (platform-level) provide precise time-based limiting.
-fn now_approx_secs() -> u64 {
-    let count = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    // Rough approximation: ~100 requests/sec for a telemetry worker
-    count / 100
-}
-
-/// Check if a request is allowed under the rate limit.
-/// Uses atomic counters for lock-free concurrent access.
-/// Returns false if the rate limit has been exceeded.
-fn check_rate_limit(count: &AtomicU32, window_start: &AtomicU64, max_per_window: u32) -> bool {
-    let now = now_approx_secs();
-    let last_reset = window_start.load(Ordering::Relaxed);
-
-    // Reset window if expired
-    if now > last_reset && now - last_reset > RATE_WINDOW_SECS {
-        // CAS to prevent double-reset race between concurrent requests
-        if window_start
-            .compare_exchange(last_reset, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        {
-            count.store(0, Ordering::Relaxed);
-        }
-    }
-
-    let current = count.fetch_add(1, Ordering::Relaxed);
-    current < max_per_window
-}
 
 // ---------------------------------------------------------------------------
 // Bounded body reading
@@ -1020,11 +1022,10 @@ mod tests {
         static TEST_COUNT: AtomicU32 = AtomicU32::new(0);
         static TEST_WINDOW: AtomicU64 = AtomicU64::new(0);
         TEST_COUNT.store(0, Ordering::Relaxed);
-        TEST_WINDOW.store(0, Ordering::Relaxed);
-        REQUEST_COUNTER.store(0, Ordering::Relaxed);
+        TEST_WINDOW.store(1000, Ordering::Relaxed);
 
         for _ in 0..5 {
-            assert!(check_rate_limit(&TEST_COUNT, &TEST_WINDOW, 10));
+            assert!(check_rate_limit_at(&TEST_COUNT, &TEST_WINDOW, 10, 1030));
         }
     }
 
@@ -1033,14 +1034,29 @@ mod tests {
         static TEST_COUNT: AtomicU32 = AtomicU32::new(0);
         static TEST_WINDOW: AtomicU64 = AtomicU64::new(0);
         TEST_COUNT.store(0, Ordering::Relaxed);
-        TEST_WINDOW.store(0, Ordering::Relaxed);
-        REQUEST_COUNTER.store(10000, Ordering::Relaxed); // Avoid window reset during test
+        TEST_WINDOW.store(1000, Ordering::Relaxed);
 
         for _ in 0..10 {
-            check_rate_limit(&TEST_COUNT, &TEST_WINDOW, 10);
+            check_rate_limit_at(&TEST_COUNT, &TEST_WINDOW, 10, 1030);
         }
         // 11th request should be blocked
-        assert!(!check_rate_limit(&TEST_COUNT, &TEST_WINDOW, 10));
+        assert!(!check_rate_limit_at(&TEST_COUNT, &TEST_WINDOW, 10, 1030));
+    }
+
+    #[test]
+    fn rate_limit_window_resets_after_expiry() {
+        static TEST_COUNT: AtomicU32 = AtomicU32::new(0);
+        static TEST_WINDOW: AtomicU64 = AtomicU64::new(0);
+        TEST_COUNT.store(0, Ordering::Relaxed);
+        TEST_WINDOW.store(1000, Ordering::Relaxed);
+
+        for _ in 0..10 {
+            check_rate_limit_at(&TEST_COUNT, &TEST_WINDOW, 10, 1030);
+        }
+        assert!(!check_rate_limit_at(&TEST_COUNT, &TEST_WINDOW, 10, 1030));
+        // After the 60s window expires, requests are allowed again
+        assert!(check_rate_limit_at(&TEST_COUNT, &TEST_WINDOW, 10, 1091));
+        assert_eq!(TEST_WINDOW.load(Ordering::Relaxed), 1091);
     }
 
     // --- Payload validation tests ---
