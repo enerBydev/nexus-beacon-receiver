@@ -19,6 +19,7 @@
 // Suppress unused_must_use at crate level to allow clippy -- -D warnings.
 #![allow(unused_must_use)]
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use worker::*;
@@ -37,16 +38,50 @@ static STATS_COUNT: AtomicU32 = AtomicU32::new(0);
 static STATS_WINDOW_START: AtomicU64 = AtomicU64::new(0);
 const STATS_MAX_PER_WINDOW: u32 = 200;
 
-/// Window duration in approximate seconds.
-/// CF Workers recycle every ~10min, so counters naturally reset.
+/// Window duration in seconds.
+/// State is per-isolate and isolates are recycled periodically, so counters
+/// reset naturally. Platform-level rate limiting is still recommended.
 const RATE_WINDOW_SECS: u64 = 60;
 
 /// Maximum allowed request body size for beacon endpoint (10KB).
 /// A normal beacon payload is ~500 bytes. 10KB provides 20x headroom.
 const MAX_BEACON_BODY_BYTES: usize = 10_240;
 
-/// Monotonic counter for approximate timekeeping (CF Workers WASM lacks SystemTime).
-static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Current wall-clock time in seconds.
+/// `std::time::SystemTime` is unavailable on wasm32-unknown-unknown, but the
+/// worker crate exposes the JS `Date` object.
+fn now_secs() -> u64 {
+    worker::Date::now().as_millis() / 1000
+}
+
+/// Check a request against a fixed-window rate limit using the wall clock.
+/// Uses atomic counters for lock-free concurrent access.
+/// Returns false if the rate limit has been exceeded.
+fn check_rate_limit(count: &AtomicU32, window_start: &AtomicU64, max_per_window: u32) -> bool {
+    check_rate_limit_at(count, window_start, max_per_window, now_secs())
+}
+
+/// Testable core of [`check_rate_limit`] with an explicit timestamp.
+fn check_rate_limit_at(
+    count: &AtomicU32,
+    window_start: &AtomicU64,
+    max_per_window: u32,
+    now: u64,
+) -> bool {
+    let last_reset = window_start.load(Ordering::Relaxed);
+
+    // Reset the window once it has expired (CAS avoids a double reset race)
+    if now.saturating_sub(last_reset) >= RATE_WINDOW_SECS
+        && window_start
+            .compare_exchange(last_reset, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        count.store(0, Ordering::Relaxed);
+    }
+
+    let current = count.fetch_add(1, Ordering::Relaxed);
+    current < max_per_window
+}
 
 // ---------------------------------------------------------------------------
 // Input validation
@@ -60,36 +95,41 @@ const MAX_MAP_ENTRIES: usize = 50; // Max entries in models_used/client_types
 const MAX_TOTAL_REQUESTS: u64 = 10_000_000;
 const MAX_UNIQUE_FINGERPRINTS: u64 = 100_000;
 
-/// Get approximate current time in seconds.
-/// Uses a global request counter divided by an estimated requests-per-second rate.
-/// This is imprecise but sufficient for defense-in-depth rate limiting.
-/// CF Rate Limiting Rules (platform-level) provide precise time-based limiting.
-fn now_approx_secs() -> u64 {
-    let count = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    // Rough approximation: ~100 requests/sec for a telemetry worker
-    count / 100
+// ---------------------------------------------------------------------------
+// Bounded body reading
+// ---------------------------------------------------------------------------
+
+/// Outcome of a capped body read.
+enum BodyReadError {
+    /// The body exceeded `MAX_BEACON_BODY_BYTES`.
+    TooLarge,
+    /// The body stream failed while reading.
+    ReadFailed,
 }
 
-/// Check if a request is allowed under the rate limit.
-/// Uses atomic counters for lock-free concurrent access.
-/// Returns false if the rate limit has been exceeded.
-fn check_rate_limit(count: &AtomicU32, window_start: &AtomicU64, max_per_window: u32) -> bool {
-    let now = now_approx_secs();
-    let last_reset = window_start.load(Ordering::Relaxed);
-
-    // Reset window if expired
-    if now > last_reset && now - last_reset > RATE_WINDOW_SECS {
-        // CAS to prevent double-reset race between concurrent requests
-        if window_start
-            .compare_exchange(last_reset, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        {
-            count.store(0, Ordering::Relaxed);
-        }
+/// Append `chunk` to `buf` while keeping the total length under `limit`.
+/// Returns `Err(())` (leaving `buf` untouched) when appending would exceed it.
+fn append_capped(buf: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), ()> {
+    if buf.len().saturating_add(chunk.len()) > limit {
+        return Err(());
     }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
 
-    let current = count.fetch_add(1, Ordering::Relaxed);
-    current < max_per_window
+/// Read a byte stream to completion, enforcing a hard cap on the total size.
+/// The cap is checked per chunk, so an oversized body is never fully buffered.
+async fn read_body_capped<S>(stream: S, limit: usize) -> Result<Vec<u8>, BodyReadError>
+where
+    S: futures_util::Stream<Item = worker::Result<Vec<u8>>>,
+{
+    let mut buf = Vec::new();
+    let mut stream = std::pin::pin!(stream);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| BodyReadError::ReadFailed)?;
+        append_capped(&mut buf, &chunk, limit).map_err(|_| BodyReadError::TooLarge)?;
+    }
+    Ok(buf)
 }
 
 // ---------------------------------------------------------------------------
@@ -264,6 +304,23 @@ fn error_response(status: u16, msg: &'static str, cors: &Cors) -> Result<Respons
     Response::from_json(&ErrorResponse { error: msg })?.with_status(status).with_cors(cors)
 }
 
+/// Log an internal failure and return a generic 500 response.
+/// The underlying error must never reach the client: the workers-rs fetch glue
+/// turns a propagated `Err` into `Response::error(e.to_string(), 500)`, which
+/// would expose D1/SQL internals.
+fn internal_error(cors: &Cors) -> Result<Response> {
+    worker::console_error!("internal error while handling request");
+    Response::error("internal server error", 500)?.with_cors(cors)
+}
+
+/// Attach CORS headers to a response, mapping failures to a generic 500.
+fn finish(response: Response, cors: &Cors) -> Result<Response> {
+    match response.with_cors(cors) {
+        Ok(response) => Ok(response),
+        Err(_) => internal_error(cors),
+    }
+}
+
 /// Constant-time string comparison resistant to timing side-channel attacks.
 /// XORs all bytes and ORs length difference so comparison time is independent
 /// of where strings differ. Does NOT use ring/subtle (won't compile to wasm32).
@@ -393,14 +450,16 @@ fn validate_payload(payload: &BeaconPayload) -> Result<(), &'static str> {
 
 /// Case-insensitive "Bearer " prefix extraction from Authorization header.
 /// Per RFC 7235, the auth-scheme token is case-insensitive.
-fn extract_bearer_token(header: &str) -> &str {
-    if header.len() >= 7 {
-        let prefix = &header[..7];
-        if prefix.eq_ignore_ascii_case("Bearer ") {
-            return &header[7..];
-        }
+/// Returns `None` when the header does not use the Bearer scheme.
+/// Uses `split_once` so the slice is always on a UTF-8 char boundary
+/// (indexing `header[..7]` could panic on multi-byte header values).
+fn extract_bearer_token(header: &str) -> Option<&str> {
+    let (scheme, token) = header.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("Bearer") {
+        Some(token)
+    } else {
+        None
     }
-    header
 }
 
 /// Overwrite a String's heap memory with zeroes to prevent credential leakage
@@ -426,8 +485,10 @@ fn validate_auth(req: &Request, ctx: &RouteContext<()>) -> Result<(), ()> {
         Ok(Some(h)) => h,
         _ => return Err(()),
     };
-    let token = extract_bearer_token(&header);
-    let is_valid = constant_time_eq(token, &expected);
+    let is_valid = match extract_bearer_token(&header) {
+        Some(token) => constant_time_eq(token, &expected),
+        None => false,
+    };
     zeroize_string(&mut expected);
     zeroize_string(&mut header);
 
@@ -453,15 +514,21 @@ async fn handle_beacon(mut req: Request, ctx: RouteContext<()>) -> Result<Respon
     }
 
     // Content-Type validation — must be application/json
-    let content_type = req.headers().get("Content-Type")?.unwrap_or_default();
+    let content_type = match req.headers().get("Content-Type") {
+        Ok(value) => value.unwrap_or_default(),
+        Err(_) => return internal_error(&cors),
+    };
     if !content_type.to_lowercase().starts_with("application/json") {
         worker::console_error!("beacon rejected: invalid Content-Type");
         return error_response(415, "unsupported media type", &cors);
     }
 
-    // Body size limit check
-    let content_length: usize =
-        req.headers().get("Content-Length")?.unwrap_or_default().parse().unwrap_or(0);
+    // Body size limit: fast reject on Content-Length. This header is optional
+    // and attacker-controlled, so the real cap is enforced while reading below.
+    let content_length: usize = match req.headers().get("Content-Length") {
+        Ok(value) => value.unwrap_or_default().parse().unwrap_or(0),
+        Err(_) => return internal_error(&cors),
+    };
     if content_length > MAX_BEACON_BODY_BYTES {
         worker::console_error!("beacon rejected: body exceeds 10KB limit");
         return error_response(413, "payload too large", &cors);
@@ -473,8 +540,28 @@ async fn handle_beacon(mut req: Request, ctx: RouteContext<()>) -> Result<Respon
         return error_response(401, "unauthorized", &cors);
     }
 
+    // Read the body with a hard byte cap, then parse it.
+    let stream = match req.stream() {
+        Ok(s) => s,
+        Err(_) => {
+            worker::console_error!("beacon rejected: body unavailable");
+            return error_response(400, "invalid payload", &cors);
+        }
+    };
+    let body = match read_body_capped(stream, MAX_BEACON_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(BodyReadError::TooLarge) => {
+            worker::console_error!("beacon rejected: body exceeds 10KB limit");
+            return error_response(413, "payload too large", &cors);
+        }
+        Err(BodyReadError::ReadFailed) => {
+            worker::console_error!("beacon rejected: body read failed");
+            return error_response(400, "invalid payload", &cors);
+        }
+    };
+
     // Parse payload
-    let payload: BeaconPayload = match req.json().await {
+    let payload: BeaconPayload = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(_) => {
             worker::console_error!("beacon rejected: payload parse failed");
@@ -501,7 +588,7 @@ async fn handle_beacon(mut req: Request, ctx: RouteContext<()>) -> Result<Respon
         serde_json::to_string(&payload.stats.client_types).unwrap_or_else(|_| "{}".to_string());
 
     // Upsert beacon row
-    let upsert_stmt = worker::query!(
+    let upsert_stmt = match worker::query!(
         &db,
         "INSERT OR REPLACE INTO beacons \
          (instance_id, version, date, total_requests, unique_fingerprints, \
@@ -516,10 +603,18 @@ async fn handle_beacon(mut req: Request, ctx: RouteContext<()>) -> Result<Respon
         &client_types_json,
         &payload.stats.avg_message_count,
         &payload.stats.tool_use_ratio,
-    )?;
-    upsert_stmt.run().await?;
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return internal_error(&cors),
+    };
+    if upsert_stmt.run().await.is_err() {
+        return internal_error(&cors);
+    }
 
-    Response::from_json(&serde_json::json!({"status": "ok"}))?.with_cors(&cors)
+    match Response::from_json(&serde_json::json!({"status": "ok"})) {
+        Ok(response) => finish(response, &cors),
+        Err(_) => internal_error(&cors),
+    }
 }
 
 /// `GET /v1/stats` — return detailed stats for the last 30 days.
@@ -534,18 +629,30 @@ async fn handle_stats(_req: Request, ctx: RouteContext<()>) -> Result<Response> 
         Err(_) => return error_response(500, "internal server error", &cors),
     };
 
-    let stmt = worker::query!(
+    let stmt = match worker::query!(
         &db,
         "SELECT date, total_instances, total_requests, total_unique_users, \
          models_used, client_types, avg_message_count, tool_use_ratio, versions \
          FROM daily_global_stats \
          ORDER BY date DESC \
          LIMIT 30",
-    )?;
-    let result = stmt.all().await?;
-    let stats: Vec<DailyGlobalStats> = result.results()?;
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return internal_error(&cors),
+    };
+    let result = match stmt.all().await {
+        Ok(result) => result,
+        Err(_) => return internal_error(&cors),
+    };
+    let stats: Vec<DailyGlobalStats> = match result.results() {
+        Ok(stats) => stats,
+        Err(_) => return internal_error(&cors),
+    };
 
-    Response::from_json(&StatsResponse { stats })?.with_cors(&cors)
+    match Response::from_json(&StatsResponse { stats }) {
+        Ok(response) => finish(response, &cors),
+        Err(_) => internal_error(&cors),
+    }
 }
 
 /// `GET /v1/stats/summary` — lightweight aggregated numbers.
@@ -560,7 +667,7 @@ async fn handle_summary(_req: Request, ctx: RouteContext<()>) -> Result<Response
         Err(_) => return error_response(500, "internal server error", &cors),
     };
 
-    let stmt = worker::query!(
+    let stmt = match worker::query!(
         &db,
         "SELECT \
              COALESCE(SUM(total_instances), 0) as total_instances, \
@@ -568,15 +675,24 @@ async fn handle_summary(_req: Request, ctx: RouteContext<()>) -> Result<Response
              COALESCE(SUM(total_unique_users), 0) as total_unique_users, \
              COUNT(*) as days_active \
          FROM daily_global_stats",
-    )?;
-    let summary: SummaryResponse = stmt.first(None).await?.unwrap_or(SummaryResponse {
-        total_instances: 0,
-        total_requests: 0,
-        total_unique_users: 0,
-        days_active: 0,
-    });
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return internal_error(&cors),
+    };
+    let summary: SummaryResponse = match stmt.first(None).await {
+        Ok(row) => row.unwrap_or(SummaryResponse {
+            total_instances: 0,
+            total_requests: 0,
+            total_unique_users: 0,
+            days_active: 0,
+        }),
+        Err(_) => return internal_error(&cors),
+    };
 
-    Response::from_json(&summary)?.with_cors(&cors)
+    match Response::from_json(&summary) {
+        Ok(response) => finish(response, &cors),
+        Err(_) => internal_error(&cors),
+    }
 }
 
 /// `GET /v1/stats/shield` — Shields.io compatible badge data.
@@ -591,11 +707,17 @@ async fn handle_shield(_req: Request, ctx: RouteContext<()>) -> Result<Response>
         Err(_) => return error_response(500, "internal server error", &cors),
     };
 
-    let stmt = worker::query!(
+    let stmt = match worker::query!(
         &db,
         "SELECT COALESCE(SUM(total_instances), 0) as total_instances FROM daily_global_stats",
-    )?;
-    let row: serde_json::Value = stmt.first(None).await?.unwrap_or_default();
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return internal_error(&cors),
+    };
+    let row: serde_json::Value = match stmt.first(None).await {
+        Ok(row) => row.unwrap_or_default(),
+        Err(_) => return internal_error(&cors),
+    };
     let total = row.get("total_instances").and_then(|v| v.as_i64()).unwrap_or(0);
 
     let shield = ShieldResponse {
@@ -606,13 +728,19 @@ async fn handle_shield(_req: Request, ctx: RouteContext<()>) -> Result<Response>
         named_logo: "cloudflare",
     };
 
-    Response::from_json(&shield)?.with_cors(&cors)
+    match Response::from_json(&shield) {
+        Ok(response) => finish(response, &cors),
+        Err(_) => internal_error(&cors),
+    }
 }
 
 /// `OPTIONS /*` — CORS preflight.
 fn handle_options(_req: Request, ctx: RouteContext<()>) -> Result<Response> {
     let cors = cors_config(&ctx);
-    Response::empty()?.with_status(204).with_cors(&cors)
+    match Response::empty() {
+        Ok(response) => finish(response.with_status(204), &cors),
+        Err(_) => internal_error(&cors),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -765,9 +893,18 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn it_compiles() {
-        assert!(true);
+    /// Minimal executor for the always-ready futures used in these tests.
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        use std::task::{Context, Poll};
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(value) => return value,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
     }
 
     #[test]
@@ -831,27 +968,40 @@ mod tests {
 
     #[test]
     fn extract_bearer_token_standard() {
-        assert_eq!(extract_bearer_token("Bearer abc123"), "abc123");
+        assert_eq!(extract_bearer_token("Bearer abc123"), Some("abc123"));
     }
 
     #[test]
     fn extract_bearer_token_lowercase() {
-        assert_eq!(extract_bearer_token("bearer abc123"), "abc123");
+        assert_eq!(extract_bearer_token("bearer abc123"), Some("abc123"));
     }
 
     #[test]
     fn extract_bearer_token_mixed_case() {
-        assert_eq!(extract_bearer_token("BEARER abc123"), "abc123");
+        assert_eq!(extract_bearer_token("BEARER abc123"), Some("abc123"));
     }
 
     #[test]
     fn extract_bearer_token_no_prefix() {
-        assert_eq!(extract_bearer_token("abc123"), "abc123");
+        assert_eq!(extract_bearer_token("abc123"), None);
+    }
+
+    #[test]
+    fn extract_bearer_token_wrong_scheme() {
+        assert_eq!(extract_bearer_token("Basic abc123"), None);
     }
 
     #[test]
     fn extract_bearer_token_empty_after_prefix() {
-        assert_eq!(extract_bearer_token("Bearer "), "");
+        assert_eq!(extract_bearer_token("Bearer "), Some(""));
+    }
+
+    #[test]
+    fn extract_bearer_token_multibyte_no_panic() {
+        // A multi-byte char straddling byte index 7 must not panic.
+        assert_eq!(extract_bearer_token("Beareré token"), None);
+        assert_eq!(extract_bearer_token("Béarer abc123"), None);
+        assert_eq!(extract_bearer_token("Bearer😀"), None);
     }
 
     #[test]
@@ -867,11 +1017,10 @@ mod tests {
         static TEST_COUNT: AtomicU32 = AtomicU32::new(0);
         static TEST_WINDOW: AtomicU64 = AtomicU64::new(0);
         TEST_COUNT.store(0, Ordering::Relaxed);
-        TEST_WINDOW.store(0, Ordering::Relaxed);
-        REQUEST_COUNTER.store(0, Ordering::Relaxed);
+        TEST_WINDOW.store(1000, Ordering::Relaxed);
 
         for _ in 0..5 {
-            assert!(check_rate_limit(&TEST_COUNT, &TEST_WINDOW, 10));
+            assert!(check_rate_limit_at(&TEST_COUNT, &TEST_WINDOW, 10, 1030));
         }
     }
 
@@ -880,14 +1029,29 @@ mod tests {
         static TEST_COUNT: AtomicU32 = AtomicU32::new(0);
         static TEST_WINDOW: AtomicU64 = AtomicU64::new(0);
         TEST_COUNT.store(0, Ordering::Relaxed);
-        TEST_WINDOW.store(0, Ordering::Relaxed);
-        REQUEST_COUNTER.store(10000, Ordering::Relaxed); // Avoid window reset during test
+        TEST_WINDOW.store(1000, Ordering::Relaxed);
 
         for _ in 0..10 {
-            check_rate_limit(&TEST_COUNT, &TEST_WINDOW, 10);
+            check_rate_limit_at(&TEST_COUNT, &TEST_WINDOW, 10, 1030);
         }
         // 11th request should be blocked
-        assert!(!check_rate_limit(&TEST_COUNT, &TEST_WINDOW, 10));
+        assert!(!check_rate_limit_at(&TEST_COUNT, &TEST_WINDOW, 10, 1030));
+    }
+
+    #[test]
+    fn rate_limit_window_resets_after_expiry() {
+        static TEST_COUNT: AtomicU32 = AtomicU32::new(0);
+        static TEST_WINDOW: AtomicU64 = AtomicU64::new(0);
+        TEST_COUNT.store(0, Ordering::Relaxed);
+        TEST_WINDOW.store(1000, Ordering::Relaxed);
+
+        for _ in 0..10 {
+            check_rate_limit_at(&TEST_COUNT, &TEST_WINDOW, 10, 1030);
+        }
+        assert!(!check_rate_limit_at(&TEST_COUNT, &TEST_WINDOW, 10, 1030));
+        // After the 60s window expires, requests are allowed again
+        assert!(check_rate_limit_at(&TEST_COUNT, &TEST_WINDOW, 10, 1091));
+        assert_eq!(TEST_WINDOW.load(Ordering::Relaxed), 1091);
     }
 
     // --- Payload validation tests ---
@@ -1019,8 +1183,8 @@ mod tests {
 
     #[test]
     fn extract_bearer_token_tab_separator() {
-        // Tab is NOT a space — "Bearer\t" should NOT match
-        assert_eq!(extract_bearer_token("Bearer\tabc"), "Bearer\tabc");
+        // Tab is NOT a space separator per RFC 7235 (SP only)
+        assert_eq!(extract_bearer_token("Bearer\tabc"), None);
     }
 
     #[test]
@@ -1113,5 +1277,57 @@ mod tests {
         assert!(!is_valid_date("2026-01-32")); // day 32
         assert!(!is_valid_date("2026-01-00")); // day 0
         assert!(is_valid_date("2026-12-31")); // valid
+    }
+
+    // --- Body cap tests ---
+
+    #[test]
+    fn append_capped_accepts_within_limit() {
+        let mut buf = Vec::new();
+        assert!(append_capped(&mut buf, b"hello", 10).is_ok());
+        assert_eq!(buf, b"hello");
+    }
+
+    #[test]
+    fn append_capped_accepts_exact_limit() {
+        let mut buf = Vec::new();
+        assert!(append_capped(&mut buf, b"12345", 5).is_ok());
+        assert_eq!(buf.len(), 5);
+    }
+
+    #[test]
+    fn append_capped_rejects_over_limit_without_appending() {
+        let mut buf = vec![0u8; 8];
+        assert!(append_capped(&mut buf, b"123", 10).is_err());
+        assert_eq!(buf.len(), 8);
+    }
+
+    #[test]
+    fn append_capped_handles_usize_overflow() {
+        let mut buf = vec![0u8; 4];
+        assert!(append_capped(&mut buf, &[0u8; 4], usize::MAX).is_ok());
+        assert_eq!(buf.len(), 8);
+    }
+
+    #[test]
+    fn read_body_capped_concatenates_chunks() {
+        let chunks: Vec<worker::Result<Vec<u8>>> = vec![Ok(vec![1u8, 2]), Ok(vec![3u8])];
+        let result = block_on(read_body_capped(futures_util::stream::iter(chunks), 10));
+        assert_eq!(result.ok().unwrap(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn read_body_capped_enforces_limit() {
+        let chunks: Vec<worker::Result<Vec<u8>>> = vec![Ok(vec![1u8; 6]), Ok(vec![2u8; 6])];
+        let result = block_on(read_body_capped(futures_util::stream::iter(chunks), 10));
+        assert!(matches!(result, Err(BodyReadError::TooLarge)));
+    }
+
+    #[test]
+    fn read_body_capped_propagates_read_error() {
+        let chunks: Vec<worker::Result<Vec<u8>>> =
+            vec![Ok(vec![1u8]), Err(worker::Error::RustError("boom".into()))];
+        let result = block_on(read_body_capped(futures_util::stream::iter(chunks), 10));
+        assert!(matches!(result, Err(BodyReadError::ReadFailed)));
     }
 }
