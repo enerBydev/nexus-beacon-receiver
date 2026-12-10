@@ -908,11 +908,6 @@ mod tests {
     }
 
     #[test]
-    fn it_compiles() {
-        assert!(true);
-    }
-
-    #[test]
     fn merge_json_empty() {
         assert_eq!(merge_json_objects(&[]), "{}");
     }
